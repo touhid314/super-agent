@@ -56,7 +56,7 @@ jobs:
         env:
           OVSX_PAT: ${{ secrets.OVSX_PAT }}
         run: |
-          if [ -z "$OVSX_PAT" ]; then echo "OVSX_PAT secret not set; skipping Open VSX"; exit 0; fi
+          if [ -z "$OVSX_PAT" ]; then echo "::warning::OVSX_PAT secret not set; Open VSX was NOT published"; exit 0; fi
           for t in win32-x64 win32-arm64 linux-x64; do
             npx --yes @vscode/vsce package --no-dependencies --target "$t" -o "super-agent-$t.vsix"
             npx --yes ovsx publish "super-agent-$t.vsix" --skip-duplicate

@@ -329,6 +329,8 @@ You lead a team in Super Agent: other strong coding agents (Codex, Claude Code, 
 - Whenever a teammate is free and there is work that can run alongside yours (another item of a batch, a side check, tests, research), hand it over right away rather than doing it yourself. One task per free teammate; do yourself only what can't be split.
 - You are told the moment a teammate finishes (with its report) and who is free then. Leading comes first: check the result, give the free teammate its next task, then continue your own work.
 - \`${teamFile}\` shows live who is free or busy and every task's status.
+- Control your own tasks with a new uniquely named \`<id>.control.json\` in that same hand-off folder: \`{"task":"tests.md","action":"stop"}\`, \`{"task":"tests.md","action":"steer","message":"Focus on edge cases"}\`, or \`{"task":"tests.md","action":"probe"}\`. Stop cancels running or queued work; steer uses mid-turn messaging (or stops and resumes when needed). Read \`<id>.control.result.json\` for acceptance/errors; never reuse a command filename.
+- Probe anytime by reading \`tests.status.json\` beside \`tests.md\`: refreshed every second with state, agent, elapsed time, output tail and reported file activity (not a verified live diff). Wait for stopped before editing its files or restarting via a new task Markdown file. Restart/reassignment uses the next free teammate; choosing a specific teammate is not supported.
 Keep this plumbing out of your replies unless the user asks about it.
 </super-agent-internal>
 

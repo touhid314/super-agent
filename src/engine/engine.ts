@@ -93,6 +93,7 @@ export class Engine {
   /** Who could take work at the last check (see teamChanged). */
   private teamSig?: string;
   private scans = new Map<string, NodeJS.Timeout>();
+  private probeTimer?: NodeJS.Timeout;
   /** What the current run of each thread is doing, parsed from its output. */
   private live = new Map<string, ActivityParser>();
   /** Workspace snapshot taken when each top-level thread's current turn started. */
@@ -239,6 +240,7 @@ export class Engine {
     // Send now: into the running turn if the CLI can take it, else the agent stops and resumes with it at once.
     const runId = t.runId!;
     void (this.d.steer?.(runId, msg, 'message from you') ?? Promise.resolve(false)).then((steered) => {
+      if (t!.stopped || this.get(t!.id) !== t) return;
       if (steered) return this.sys(t!, `Sent to ${this.label(t!.leadId)} while it works.`);
       if (t!.runId !== runId) return void t!.queue.unshift(msg); // the turn just ended: next in line
       t!.queue.unshift(`You were interrupted by a new message from the user. Take it into account, then continue the task:\n\n${msg}`);
@@ -308,6 +310,14 @@ export class Engine {
 
   stop(threadId: string): void {
     const t = this.get(threadId);
+    if (t) {
+      t.stopped = true;
+      t.restarting = undefined;
+      t.queue = [];
+      t.pending = undefined;
+      t.awaitingHelpers = undefined;
+    }
+    for (const child of this.threads.filter((child) => child.parentId === threadId)) this.stop(child.id);
     if (t) this.cancelAsks(t);
     if (t?.runId) this.d.cancelRun(t.runId);
     if (t && t.status === 'waiting') {
@@ -318,6 +328,7 @@ export class Engine {
       this.sys(t, 'Stopped.');
       this.pump(); // a lead waiting only on this helper is released
     }
+    this.changed();
   }
 
   /** Feature 1: switch who leads a thread; the next turn continues with full context. */
@@ -536,6 +547,7 @@ export class Engine {
 
   private schedule(t: Thread, prompt: string, preferred?: Account): void {
     if (this.get(t.id) !== t) return; // delayed retries cannot revive deleted threads
+    t.stopped = undefined;
     if (prompt.startsWith(CMD)) {
       // A slash command belongs to one CLI's conversation: it runs on that agent or not at all (no waiting, no hand-over).
       const target = preferred ?? this.commandAccount(t);
@@ -595,7 +607,7 @@ export class Engine {
   wake(accountId: string, sessionId: string): boolean {
     const t = this.threads.find((x) => x.session?.id === sessionId && x.session.accountId === accountId);
     const acc = this.account(accountId);
-    if (!t || !acc || t.status !== 'idle') return false;
+    if (!t || !acc || t.stopped || t.status !== 'idle') return false;
     log('engine', `woke up: "${t.title}" on ${acc.label} (its background work)`, { thread: t.id });
     void this.start(t, acc, '', true);
     return true;
@@ -696,7 +708,7 @@ export class Engine {
     let res: RunResult;
     try {
       await this.snaps.get(t.id); // the agent may only touch files once the "before" picture is taken
-      res = this.get(t.id) !== t
+      res = this.get(t.id) !== t || t.stopped
         ? { code: null, finalText: '', rateLimited: false, cancelled: true, timedOut: false }
         : await this.d.runAgent({
         runId,
@@ -712,6 +724,7 @@ export class Engine {
         onText: (text) => {
           if (this.get(t.id) !== t) return;
           parser.feed(text);
+          if (t.helperFile) t.outputTail = ((t.outputTail ?? '') + text).slice(-24000);
           this.d.onOutput(t.id, text);
           this.queueSave();
         },
@@ -734,6 +747,7 @@ export class Engine {
       return this.pump();
     }
     t.runId = undefined;
+    if (t.stopped) res = { ...res, cancelled: true, finalText: '' };
     t.waitingOn = res.background?.length ? res.background : undefined;
     parser.flush();
     this.live.delete(t.id);
@@ -795,7 +809,7 @@ export class Engine {
       this.sys(t, `${acc.label} failed: ${res.error}`);
       this.sys(t, `Updating ${name}…`);
       void this.d.updateCli(acc.kind).then((r) => {
-        if (this.get(t.id) !== t) return;
+        if (this.get(t.id) !== t || t.stopped) return;
         t.status = 'idle';
         if (r.ok) {
           this.sys(t, `${name} updated${r.from && r.to && r.from !== r.to ? ` (${r.from} → ${r.to})` : ''}. Trying again.`);
@@ -822,7 +836,7 @@ export class Engine {
         t.retried = true;
         this.sys(t, resumeStalled ? `${acc.label} stopped responding; resuming its session once to finish the task.` : `${acc.label} hit a temporary service error (${why}); trying again.`);
         const retry = () => {
-          if (this.get(t.id) !== t || t.status !== 'idle' || t.queue.length) return;
+          if (this.get(t.id) !== t || t.stopped || t.status !== 'idle' || t.queue.length) return;
           this.schedule(t, resumeStalled ? `Your previous turn stopped after a period without activity. Continue from your saved session, check what is already done, and finish this request:\n\n${prompt}` : prompt, acc);
           this.changed();
           this.pump();
@@ -889,6 +903,9 @@ export class Engine {
         this.scans.set(dir, setTimeout(() => this.scanHandoffs(cwd, dir), 400));
       });
       this.watchers.set(dir, { w, cwd });
+      this.probeTimer ??= setInterval(() => {
+        for (const { cwd: project } of this.watchers.values()) this.writeProbes(project);
+      }, 1000);
     } catch {
       /* folder not writable */
     }
@@ -899,17 +916,72 @@ export class Engine {
     try {
       files = (fs.readdirSync(dir, { recursive: true }) as string[])
         .map((f) => path.join(dir, f))
-        .filter((f) => f.endsWith('.md') && !f.endsWith('.result.md') && !this.handled.has(f))
+        .filter((f) => (f.endsWith('.control.json') || (f.endsWith('.md') && !f.endsWith('.result.md'))) && !this.handled.has(f))
         .map((file) => ({ file, at: fs.statSync(file).mtimeMs }));
     } catch {
       return;
     }
     const declined = new Map<Thread, { title: string; file: string }[]>();
     for (const { file } of files.sort((a, b) => a.at - b.at || a.file.localeCompare(b.file, undefined, { numeric: true }))) {
+      if (file.endsWith('.control.json')) {
+        this.onControl(cwd, file);
+        continue;
+      }
       const no = this.onHandoff(cwd, file);
       if (no) declined.set(no.lead, [...(declined.get(no.lead) ?? []), no.item]);
     }
     for (const [lead, items] of declined) this.declineHandoffs(lead, items);
+  }
+
+  /** One-use commands are scoped to the lead's own hand-off directory. */
+  private onControl(cwd: string, file: string): void {
+    let command: { task: string; action: string; message?: string };
+    try { command = JSON.parse(fs.readFileSync(file, 'utf8')); }
+    catch { return; } // a writer may still be completing the JSON
+    this.handled.add(file);
+    let error: string | undefined;
+    try {
+      if (!command || typeof command.task !== 'string' || path.basename(command.task) !== command.task || !command.task.endsWith('.md')) throw new Error('task must be a hand-off filename in this directory');
+      const owner = this.get(path.basename(path.dirname(file)));
+      const target = path.join(path.dirname(file), command.task);
+      const task = this.threads.find((t) => t.helperFile === target && t.parentId === owner?.id && t.cwd === cwd);
+      if (!owner || owner.cwd !== cwd || !task) throw new Error('No task owned by this lead with that filename');
+      if (command.action === 'stop') this.stop(task.id);
+      else if (command.action === 'steer') {
+        if (typeof command.message !== 'string' || !command.message.trim()) throw new Error('steer requires message');
+        if (task.stopped || task.status === 'idle') throw new Error('Task is no longer active; write a new hand-off to restart');
+        this.send(task.id, command.message, cwd);
+      } else if (command.action !== 'probe') throw new Error('action must be stop, steer or probe');
+      this.writeProbes(cwd);
+    } catch (err) { error = (err as Error).message; }
+    try {
+      fs.writeFileSync(file.replace(/\.json$/, '.result.json'), JSON.stringify({ ok: !error, error, at: Date.now() }, null, 2));
+    } catch { /* the thread still holds the task state */ }
+    this.changed();
+  }
+
+  private writeProbes(cwd: string): void {
+    for (const t of this.threads.filter((t) => t.cwd === cwd && t.helperFile)) {
+      const activity = [...(t.work?.items ?? []), ...(this.live.get(t.id)?.items ?? [])].slice(-40);
+      const last = t.messages.at(-1);
+      const stopped = t.stopped && t.status !== 'working';
+      const snapshot = {
+        task: path.basename(t.helperFile!), threadId: t.id, updatedAt: Date.now(),
+        status: stopped ? 'stopped' : t.stopped ? 'stopping' : t.status === 'working' ? 'working' : t.status === 'waiting' ? 'queued' : 'finished',
+        agent: this.label(t.leadId), accountId: t.leadId,
+        startedAt: t.runStartedAt,
+        elapsedMs: t.runStartedAt ? Math.max(0, (t.status === 'working' ? Date.now() : last?.at ?? t.runStartedAt) - t.runStartedAt) : 0,
+        approval: t.approval, activity,
+        outputTail: t.outputTail ?? '',
+        // These are reported activity and recorded changes, not an independent live workspace diff.
+        reportedFileActivity: activity.filter((item) => /edit|write|patch|file update/i.test(item)),
+        recordedChangedFiles: t.messages.flatMap((m) => m.changes?.files.map((f) => f.path) ?? []),
+        recentMessages: t.messages.slice(-6).map((m) => ({ role: m.role, text: m.text.slice(-4000) })),
+      };
+      try { fs.writeFileSync(t.helperFile!.replace(/\.md$/, '.status.json'), JSON.stringify(snapshot, null, 2)); }
+      catch { /* folder removed or not writable */ }
+    }
+    try { fs.writeFileSync(this.teamFile(cwd), this.teamStatus(cwd)); } catch { /* not writable */ }
   }
 
   /** Hand-offs written while nobody else is on the team: the lead hears at once that it must do them itself. */
@@ -963,7 +1035,7 @@ Continue the task.`;
     }
     const parent = h.parentId ? this.get(h.parentId) : undefined;
     log('engine', `helper done: "${h.title}" by ${acc.label}`, { helper: h.id, parent: parent?.id, parentStatus: parent?.status });
-    if (!parent) return;
+    if (!parent || parent.stopped) return;
     (parent.reports ??= []).push({ by: acc.label, title: h.title, text, file: shown(resultFile) });
     this.deliverReports(parent);
   }
@@ -981,6 +1053,7 @@ Continue the task.`;
       p.reports = undefined;
       const note = this.reportPrompt(p, batch);
       void (this.d.steer?.(runId, note, `report from ${batch.map((r) => `${r.by} (${r.title})`).join(', ')}`) ?? Promise.resolve(false)).then((steered) => {
+        if (p.stopped || this.get(p.id) !== p) return;
         if (steered) return log('engine', `report delivered into running turn of "${p.title}"`, { reports: batch.length });
         if (p.runId !== runId) {
           // The turn ended meanwhile: deliver as the next turn.
@@ -1142,6 +1215,7 @@ ${names} just joined your team and can take work now. If any part of this task c
   private interject(t: Thread, note: string, label: string): void {
     const runId = t.runId!;
     void (this.d.steer?.(runId, note, label) ?? Promise.resolve(false)).then((steered) => {
+      if (t.stopped || this.get(t.id) !== t) return;
       if (steered) return;
       if (t.runId !== runId) {
         // The turn just ended: the note is next in line.
@@ -1258,9 +1332,10 @@ Team right now: free: ${free.map((a) => a.label).join(', ') || 'nobody'}${busy.l
     if (handoffs.length) {
       lines.push('', '## Hand-offs (oldest first)');
       for (const h of handoffs) {
-        const done = h.status === 'idle' && h.messages.some((m) => m.role === 'agent');
+        const done = !h.stopped && h.status === 'idle' && h.messages.some((m) => m.role === 'agent');
         const state =
-          h.status === 'working' ? `working: ${this.label(h.leadId)}`
+          h.stopped ? (h.status === 'working' ? 'stopping' : 'stopped')
+          : h.status === 'working' ? `working: ${this.label(h.leadId)}`
           : h.status === 'waiting' ? (h.awaitingHelpers ? `waiting for its own helpers: ${this.label(h.leadId)}` : 'queued')
           : done ? `done: ${this.label(h.leadId)}`
           : 'stopped';
@@ -1274,6 +1349,8 @@ Team right now: free: ${free.map((a) => a.label).join(', ') || 'nobody'}${busy.l
   dispose(): void {
     if (this.saveTimer) this.save(); // VS Code is closing or reloading: keep the last changes
     for (const { w } of this.watchers.values()) w.close();
+    for (const timer of this.scans.values()) clearTimeout(timer);
+    if (this.probeTimer) clearInterval(this.probeTimer);
     if (this.wakeTimer) clearTimeout(this.wakeTimer);
   }
 }

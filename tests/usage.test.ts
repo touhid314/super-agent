@@ -1,11 +1,18 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
-import { agyWindows, codexUsage } from '../src/core/agents/usage';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { agyWindows, claudeWindows, codexUsage, UsageService } from '../src/core/agents/usage';
+import { nextReset, resetTimestamp, settleWindow } from '../src/core/usage-windows';
+import { resetsIn, resetTitle } from '../src/webview/usage-display';
+import type { ConfigStore } from '../src/core/store/config';
+
+const homes: string[] = [];
+const tempHome = () => { const home = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-usage-')); homes.push(home); return home; };
+afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); for (const home of homes.splice(0)) fs.rmSync(home, { recursive: true, force: true }); });
 
 function codexHome(lines: unknown[]): string {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-usage-'));
+  const home = tempHome();
   const dir = path.join(home, 'sessions', '2026', '11', '01');
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, 'rollout-a.jsonl'), lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
@@ -36,8 +43,78 @@ describe('codex usage', () => {
   });
 
   it('copes with accounts that never ran', () => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-usage-empty-'));
+    const home = tempHome();
     expect(codexUsage(acc(home)).windows).toEqual([]);
+  });
+
+  it('keeps the last report when a newer event is null or has no windows', () => {
+    const future = Math.floor(Date.now() / 1000) + 3600;
+    const home = codexHome([
+      { payload: { rate_limits: { primary: { used_percent: 100, window_minutes: 300, resets_at: future } } } },
+      { payload: { rate_limits: {} } }, { payload: { rate_limits: null } },
+    ]);
+    expect(codexUsage(acc(home)).windows[0]).toEqual({ label: '5h', percent: 100, resetsAt: future * 1000 });
+  });
+
+  it('finds reset data in the previous session when a new session has not reported usage yet', () => {
+    const future = Math.floor(Date.now() / 1000) + 3600;
+    const home = codexHome([{ payload: { rate_limits: { primary: { used_percent: 45, resets_at: future } } } }]);
+    const file = path.join(home, 'sessions', '2026', '11', '01', 'new.jsonl');
+    fs.writeFileSync(file, JSON.stringify({ type: 'session_meta' }) + '\n');
+    fs.utimesSync(file, new Date(Date.now() + 1000), new Date(Date.now() + 1000));
+    expect(codexUsage(acc(home)).windows[0].resetsAt).toBe(future * 1000);
+  });
+});
+
+describe('reset times across providers', () => {
+  const future = Date.parse('2099-11-03T00:18:14Z');
+  it('accepts seconds, milliseconds and ISO dates, and rejects invalid resets', () => {
+    for (const value of [future, future / 1000, String(future / 1000), '2099-11-03T00:18:14Z']) expect(resetTimestamp(value)).toBe(future);
+    for (const value of [null, undefined, '', 0, -1, Infinity, 'unknown']) expect(resetTimestamp(value)).toBeUndefined();
+  });
+  it('reads Claude session/weekly resets in both response formats, including Sonnet', () => {
+    expect(claudeWindows({ limits: [{ kind: 'session', percent: 100, resets_at: future / 1000 }] })[0]).toEqual({ label: '5h', percent: 100, resetsAt: future });
+    const windows = claudeWindows({ five_hour: { utilization: 25, resets_at: new Date(future).toISOString() }, seven_day_sonnet: { utilization: 90, resets_at: future } });
+    expect(windows.map((w) => [w.label, w.resetsAt])).toEqual([['5h', future], ['week (Sonnet)', future]]);
+  });
+  it('keeps Antigravity resets when the CLI returns Unix seconds', () => {
+    expect(agyWindows([{ name: 'Gemini', buckets: [{ window: '5h', remaining_fraction: 0, reset_time: future / 1000 }] }])[0].resetsAt).toBe(future);
+  });
+  it('shows the reset that restores access when multiple windows are exhausted', () => {
+    const now = Date.now();
+    const windows = [{ label: '5h', percent: 100, resetsAt: now + 60000 }, { label: 'week', percent: 100, resetsAt: now + 120000 }, { label: 'other', percent: 100, resetsAt: now + 300000, other: true }];
+    expect(nextReset(windows, now)).toBe(now + 120000);
+    expect(nextReset(windows.map((w) => ({ ...w, percent: 20 })), now)).toBe(now + 60000);
+    expect(settleWindow(windows[0], now + 60000)).toEqual({ label: '5h', percent: 0, resetsAt: undefined });
+    expect(nextReset(windows, now + 300000)).toBeUndefined();
+  });
+  it('formats live countdowns and exact local reset times without NaN or a false zero-minute countdown', () => {
+    const now = Date.now();
+    expect(resetsIn(now + 1000, now)).toBe('resets in 1m');
+    expect(resetsIn(now + 3660000, now)).toBe('resets in 1h 1m');
+    expect(resetsIn(now, now)).toBe('reset time reached');
+    expect(resetsIn(NaN, now)).toBe('');
+    expect(resetTitle(future)).toContain('2099');
+    expect(resetTitle(NaN)).toBeUndefined();
+  });
+  it('retains a known reset after a failed Claude check and clears expired usage in snapshots', async () => {
+    vi.useFakeTimers();
+    const home = tempHome();
+    const future = Date.now() + 60000;
+    fs.writeFileSync(path.join(home, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'test-only' } }));
+    const account = { ...acc(home), kind: 'claude' as const };
+    const config = { accounts: [account], account: () => account } as unknown as ConfigStore;
+    const fetchMock = vi.fn().mockResolvedValueOnce({ ok: true, json: async () => ({ five_hour: { utilization: 100, resets_at: future } }) }).mockResolvedValueOnce({ ok: false, status: 429 });
+    vi.stubGlobal('fetch', fetchMock);
+    const service = new UsageService(config, { all: () => [] }, () => {});
+    await service.refresh(account.id, true);
+    await service.refresh(account.id, true);
+    expect(service.all()[account.id].windows[0].resetsAt).toBe(future);
+    expect(service.all()[account.id].note).toContain('429');
+    vi.advanceTimersByTime(60000);
+    expect(service.all()[account.id].windows[0].percent).toBe(0);
+    expect(service.load(account.id)).toBe(0);
+    expect(service.resetAt(account.id)).toBeUndefined();
   });
 });
 

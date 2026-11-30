@@ -7,6 +7,8 @@ import { useSlashMenu } from './components/SlashMenu';
 import type { RunChanges, Thread } from '../engine/types';
 import { TelegramCard, type TelegramView } from './telegram';
 import type { MarkdownImages } from '../markdown-images';
+import { nextReset, settleWindow } from '../core/usage-windows';
+import { resetsIn, resetTitle } from './usage-display';
 
 declare function acquireVsCodeApi(): { postMessage(m: unknown): void; getState(): any; setState(s: any): void };
 const vscode = acquireVsCodeApi();
@@ -72,14 +74,6 @@ const AGENT_TYPES: { kind: Account['kind']; name: string; maker: string }[] = [
   { kind: 'antigravity', name: 'Antigravity', maker: 'Google' },
 ];
 
-function resetsIn(ts?: number): string {
-  if (!ts) return '';
-  const m = Math.max(0, Math.round((ts - Date.now()) / 60000));
-  if (m < 60) return `resets in ${m}m`;
-  const h = Math.floor(m / 60);
-  return h < 48 ? `resets in ${h}h ${m % 60}m` : `resets in ${Math.round(h / 24)}d`;
-}
-
 // ---------------------------------------------------------------- app
 
 function ThreadActions({ id }: { id: string }) {
@@ -99,12 +93,11 @@ function App() {
   const [draft, setDraft] = useState('');
   /** Recent clean activity lines per thread (from the extension's parser). */
   const [steps, setSteps] = useState<Record<string, { items: string[]; startedAt?: number }>>({});
-  // Live timers ("Working for 1m 5s") tick once a second while anything runs.
+  // Reset countdowns must also advance while the team is idle or waiting for usage.
   const [, tick] = useState(0);
   const anyRunning = !!state?.threads.some((t) => t.status !== 'idle');
   useEffect(() => {
-    if (!anyRunning) return;
-    const h = setInterval(() => tick((x) => x + 1), 1000);
+    const h = setInterval(() => tick((x) => x + 1), anyRunning ? 1000 : 10000);
     return () => clearInterval(h);
   }, [anyRunning]);
   /** The one overlay open above the prompt box (opening another closes it; a click anywhere else closes it). */
@@ -499,7 +492,7 @@ function App() {
                   <span className={`u-team${a.role === 'off' ? '' : ' on'}`}>{a.role === 'master' ? '♛ lead' : a.role === 'off' ? 'off the team' : 'on the team'}</span>
                 </div>
                 <div className="muted u-acct">{a.label.replace(/^[^·]+·\s*/, '')}</div>
-                {(state.usage[a.id]?.windows ?? []).map((w, i, all) => {
+                {(state.usage[a.id]?.windows ?? []).map((w) => settleWindow(w)).map((w, i, all) => {
                   // "5h · Gemini": the window in the row, the model group (Antigravity) as a heading above its rows.
                   const [win, group] = w.label.split(' · ');
                   return [
@@ -514,11 +507,12 @@ function App() {
                       <i className={w.label.startsWith('week') ? 'week' : 'short'} style={{ width: `${Math.max(2, 100 - w.percent)}%` }} />
                     </span>
                     <span>{Math.round(100 - w.percent)}% left</span>
-                    <span className="muted u-reset">{resetsIn(w.resetsAt)}</span>
+                    <span className="muted u-reset" title={resetTitle(w.resetsAt)}>{resetsIn(w.resetsAt)}</span>
                     </div>,
                   ];
                 })}
                 {!state.usage[a.id]?.windows.length && <div className="muted">{state.usage[a.id]?.note ?? 'No limit data'}</div>}
+                {!!state.usage[a.id]?.windows.length && state.usage[a.id]?.note && <div className="muted">Last reported usage. {state.usage[a.id].note}</div>}
               </div>
             ))}
             </div>
@@ -626,11 +620,12 @@ function App() {
 function Member({ a, model, st, u }: { a: Account; model?: { id: string; name: string; isDefault: boolean }; st?: AccountStatus; u?: AccountUsage }) {
   const name = `${model?.name ?? KIND_SHORT[a.kind]}${a.effort ? ` · ${a.effort === 'medium' ? 'med' : a.effort}` : ''}`;
   const busy = (st?.busyRuns ?? 0) > 0;
-  const out = st?.login === 'signed-out' || (st?.cooldownUntil ?? 0) > Date.now() || (u?.windows ?? []).some((w) => !w.other && w.percent >= 100);
-  const windows = useMemo(() => (u?.windows ?? []).filter((w) => !w.other).sort((x, y) => (x.label.startsWith('week') ? 1 : 0) - (y.label.startsWith('week') ? 1 : 0)), [u]);
+  const windows = (u?.windows ?? []).map((w) => settleWindow(w)).filter((w) => !w.other).sort((x, y) => (x.label.startsWith('week') ? 1 : 0) - (y.label.startsWith('week') ? 1 : 0));
+  const out = st?.login === 'signed-out' || (st?.cooldownUntil ?? 0) > Date.now() || windows.some((w) => w.percent >= 100);
+  const reset = nextReset(windows);
   // Account labels are "Claude · name"; the first line already names the agent, so show just the account.
   const account = a.label.replace(/^[^·]+·\s*/, '');
-  const tip = `${KIND_SHORT[a.kind]} · ${name}${model?.isDefault ? ' (CLI default)' : ''}\nAccount: ${account}${st?.email ? ` (${st.email})` : ''}\n${a.role === 'off' ? 'Off the team' : a.role === 'master' ? 'Preferred lead' : 'On the team'}${busy ? ' · working' : ''}${out ? ` · ${st?.lastError ?? 'unavailable'}` : ''}\n${windows.map((w) => `${w.label}: ${Math.round(100 - w.percent)}% left`).join('\n')}\nClick: ${a.role === 'off' ? 'add to' : 'remove from'} team`;
+  const tip = `${KIND_SHORT[a.kind]} · ${name}${model?.isDefault ? ' (CLI default)' : ''}\nAccount: ${account}${st?.email ? ` (${st.email})` : ''}\n${a.role === 'off' ? 'Off the team' : a.role === 'master' ? 'Preferred lead' : 'On the team'}${busy ? ' · working' : ''}${out ? ` · ${st?.lastError ?? 'unavailable'}` : ''}\n${windows.map((w) => `${w.label}: ${Math.round(100 - w.percent)}% left${w.resetsAt ? `; ${resetsIn(w.resetsAt)}; ${resetTitle(w.resetsAt)}` : ''}`).join('\n')}\nClick: ${a.role === 'off' ? 'add to' : 'remove from'} team`;
   return (
     <span className={`chip ${a.role} ${busy ? 'busy' : ''} ${out ? 'out' : ''}`}>
       <button className="main" title={tip} onClick={() => send({ type: 'toggleTeam', id: a.id })}>
@@ -644,6 +639,7 @@ function Member({ a, model, st, u }: { a: Account; model?: { id: string; name: s
               </span>
             ))}
           </span>
+          {reset && <span className="member-reset" title={resetTitle(reset)}>{resetsIn(reset)}</span>}
         </span>
       </button>
       <button className="act" title="Model, reasoning effort, sign out" onClick={() => send({ type: 'pickModel', id: a.id })}>

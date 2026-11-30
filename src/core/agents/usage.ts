@@ -6,6 +6,7 @@ import type { Account, AccountUsage, JobState, UsageWindow } from '../types';
 import type { ConfigStore } from '../store/config';
 import { log } from '../log';
 import { accountEnv, commandLine, resolveCli } from './cli';
+import { resetTimestamp, settleWindow as settle } from '../usage-windows';
 
 const HOME = os.homedir();
 const CLAUDE_MIN_INTERVAL_MS = 2 * 60000;
@@ -31,7 +32,7 @@ export class UsageService {
   ) {}
 
   all(): Record<string, AccountUsage> {
-    return Object.fromEntries(this.usage);
+    return Object.fromEntries([...this.usage].map(([id, u]) => [id, { ...u, windows: u.windows.map((w) => settle(w)) }]));
   }
 
   /** Highest usage across an account's windows (0-100); unknown = 0. */
@@ -80,9 +81,9 @@ export class UsageService {
     if (u.note) log('usage', `${acc.label}: ${u.note}`);
     if (u.note?.includes('HTTP 429')) this.backoffUntil.set(id, Date.now() + CLAUDE_BACKOFF_MS);
     const prev = this.usage.get(id);
-    if (!u.windows.length && u.note?.startsWith('Usage unavailable') && prev?.windows.length) {
+    if (!u.windows.length && /^(Usage unavailable|Login token expired|Antigravity did not report|No usage reported)/.test(u.note ?? '') && prev?.windows.length) {
       // One failed check shouldn't blank the panel: keep the last numbers we had.
-      this.usage.set(id, { ...prev, windows: prev.windows.map((w) => settle(w)), runsToday: this.runsToday(id) });
+      this.usage.set(id, { ...prev, note: u.note, windows: prev.windows.map((w) => settle(w)), runsToday: this.runsToday(id) });
       this.onChange();
       return;
     }
@@ -105,57 +106,59 @@ export class UsageService {
 const windowLabel = (minutes?: number) =>
   !minutes ? 'limit' : minutes <= 360 ? `${Math.round(minutes / 60)}h` : minutes >= 10000 ? 'week' : `${Math.round(minutes / 1440)}d`;
 
-/** A window whose reset time has passed has started over. */
-function settle(w: UsageWindow, now = Date.now()): UsageWindow {
-  return w.resetsAt && w.resetsAt < now ? { ...w, percent: 0, resetsAt: undefined } : w;
-}
-
-function newestFile(dir: string, depth = 4): string | null {
+function* newestFiles(dir: string, depth = 4): Generator<string> {
   // Session logs live in sessions/YYYY/MM/DD/*.jsonl; walk newest-named folders first.
-  if (!fs.existsSync(dir)) return null;
+  if (!fs.existsSync(dir)) return;
   const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => b.name.localeCompare(a.name));
   if (depth === 0 || entries.some((e) => e.isFile() && e.name.endsWith('.jsonl'))) {
     const files = entries.filter((e) => e.isFile() && e.name.endsWith('.jsonl')).map((e) => path.join(dir, e.name));
     files.sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
-    if (files[0]) return files[0];
+    yield* files;
   }
+  if (depth === 0) return;
   for (const e of entries) {
     if (!e.isDirectory()) continue;
-    const f = newestFile(path.join(dir, e.name), depth - 1);
-    if (f) return f;
+    yield* newestFiles(path.join(dir, e.name), depth - 1);
   }
-  return null;
 }
 
 export function codexUsage(acc: Account): Omit<AccountUsage, 'runsToday'> {
   const home = acc.home ?? path.join(HOME, '.codex');
-  const file = newestFile(path.join(home, 'sessions'));
-  if (!file) return { windows: [], note: 'No Codex runs yet on this account' };
-  const stat = fs.statSync(file);
-  const fd = fs.openSync(file, 'r');
-  const len = Math.min(stat.size, 512 * 1024);
-  const buf = Buffer.alloc(len);
-  fs.readSync(fd, buf, 0, len, stat.size - len);
-  fs.closeSync(fd);
-  const lines = buf.toString('utf8').split('\n').reverse();
-  for (const line of lines) {
-    if (!line.includes('"rate_limits"')) continue;
+  let checked = 0;
+  let measuredAt: number | undefined;
+  // A new session (or a null/partial event) need not contain quota yet. Keep looking for the last report.
+  for (const file of newestFiles(path.join(home, 'sessions'))) {
+    if (++checked > 20) break;
+    const stat = fs.statSync(file);
+    measuredAt ??= stat.mtimeMs;
+    const fd = fs.openSync(file, 'r');
+    const len = Math.min(stat.size, 512 * 1024);
+    const buf = Buffer.alloc(len);
     try {
-      const rl = findKey(JSON.parse(line), 'rate_limits') as any;
-      if (!rl) continue;
-      const windows: UsageWindow[] = [];
-      for (const k of ['primary', 'secondary'] as const) {
-        const w = rl[k];
-        if (w && typeof w.used_percent === 'number') {
-          windows.push(settle({ label: windowLabel(w.window_minutes), percent: w.used_percent, resetsAt: w.resets_at ? w.resets_at * 1000 : undefined }));
+      fs.readSync(fd, buf, 0, len, stat.size - len);
+    } finally {
+      fs.closeSync(fd);
+    }
+    const lines = buf.toString('utf8').split('\n').reverse();
+    for (const line of lines) {
+      if (!line.includes('"rate_limits"')) continue;
+      try {
+        const rl = findKey(JSON.parse(line), 'rate_limits') as any;
+        if (!rl) continue;
+        const windows: UsageWindow[] = [];
+        for (const k of ['primary', 'secondary'] as const) {
+          const w = rl[k];
+          if (w && typeof w.used_percent === 'number') {
+            windows.push(settle({ label: windowLabel(w.window_minutes), percent: w.used_percent, resetsAt: resetTimestamp(w.resets_at) }));
+          }
         }
+        if (windows.length) return { windows, plan: rl.plan_type ?? undefined, measuredAt: stat.mtimeMs };
+      } catch {
+        /* partial line at the read boundary */
       }
-      return { windows, plan: rl.plan_type ?? undefined, measuredAt: stat.mtimeMs };
-    } catch {
-      /* partial line at the read boundary */
     }
   }
-  return { windows: [], note: 'No usage reported yet', measuredAt: stat.mtimeMs };
+  return { windows: [], note: checked ? 'No usage reported yet' : 'No Codex runs yet on this account', measuredAt };
 }
 
 function findKey(obj: unknown, key: string): unknown {
@@ -218,7 +221,7 @@ export function agyWindows(groups: any[], model?: string): UsageWindow[] {
         settle({
           label: `${b.window === 'weekly' ? 'week' : b.window ?? 'limit'} · ${group}`,
           percent: Math.round((1 - b.remaining_fraction) * 1000) / 10,
-          resetsAt: b.reset_time ? Date.parse(b.reset_time) : undefined,
+          resetsAt: resetTimestamp(b.reset_time),
           ...(other ? { other } : {}),
         }),
       );
@@ -268,20 +271,23 @@ export async function claudeUsage(acc: Account): Promise<Omit<AccountUsage, 'run
   });
   if (!res.ok) return { windows: [], plan, note: `Usage unavailable (HTTP ${res.status})` };
   const data = (await res.json()) as any;
+  return { windows: claudeWindows(data), plan, measuredAt: Date.now() };
+}
+
+export function claudeWindows(data: any): UsageWindow[] {
   const windows: UsageWindow[] = [];
-  const at = (s?: string) => (s ? Date.parse(s) : undefined);
   if (Array.isArray(data.limits) && data.limits.length) {
     for (const l of data.limits) {
       if (typeof l.percent !== 'number') continue;
       const label = l.kind === 'session' ? '5h' : l.kind === 'weekly' ? 'week' : String(l.kind ?? 'limit').replace(/_/g, ' ');
-      windows.push(settle({ label, percent: l.percent, resetsAt: at(l.resets_at) }));
+      windows.push(settle({ label, percent: l.percent, resetsAt: resetTimestamp(l.resets_at) }));
     }
   } else {
-    const pairs: [string, string][] = [['five_hour', '5h'], ['seven_day', 'week'], ['seven_day_opus', 'week (Opus)']];
+    const pairs: [string, string][] = [['five_hour', '5h'], ['seven_day', 'week'], ['seven_day_opus', 'week (Opus)'], ['seven_day_sonnet', 'week (Sonnet)']];
     for (const [k, label] of pairs) {
       const w = data[k];
-      if (w && typeof w.utilization === 'number') windows.push(settle({ label, percent: w.utilization, resetsAt: at(w.resets_at) }));
+      if (w && typeof w.utilization === 'number') windows.push(settle({ label, percent: w.utilization, resetsAt: resetTimestamp(w.resets_at) }));
     }
   }
-  return { windows, plan, measuredAt: Date.now() };
+  return windows;
 }

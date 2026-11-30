@@ -85,6 +85,10 @@ export interface Thread {
   knownTeam?: string[];
   /** For helper threads: the hand-off request file the lead wrote. */
   helperFile?: string;
+  /** Explicit stop wins over late steering, retries and runner answers. */
+  stopped?: boolean;
+  /** Bounded live output for the lead's probe file. */
+  outputTail?: string;
   runId?: string;
   runStartedAt?: number;
   lastLog?: string;

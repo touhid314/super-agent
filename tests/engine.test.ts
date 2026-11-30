@@ -289,6 +289,160 @@ describe('seamless hand-over when usage runs out', () => {
   });
 });
 
+describe('file-based helper controls', () => {
+  async function controlled(steer = vi.fn(async () => true)) {
+    const h = setup([acc('a', 'codex', 'master'), acc('b', 'claude')], async () => new Promise<RunResult>(() => {}), { steer });
+    const lead = h.engine.send(undefined, 'main', h.cwd);
+    await h.idle(() => h.runs.length === 1);
+    const dir = path.join(h.work, 'handoff', lead.id);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'task.md'), '# Task\nFiles: parser.ts\nImplement parser');
+    await h.idle(() => h.runs.length === 2);
+    const helper = h.engine.threads.find((t) => t.helperFile)!;
+    let serial = 0;
+    const control = async (payload: unknown) => {
+      const file = path.join(dir, `${++serial}.control.json`);
+      const ack = file.replace(/\.json$/, '.result.json');
+      fs.writeFileSync(file, JSON.stringify(payload));
+      await h.idle(() => fs.existsSync(ack));
+      return JSON.parse(fs.readFileSync(ack, 'utf8'));
+    };
+    const close = async () => {
+      h.engine.deleteThread(lead.id);
+      await h.idle(() => h.pool.get('a').busyRuns === 0 && h.pool.get('b').busyRuns === 0);
+      h.engine.dispose();
+    };
+    return { ...h, lead, helper, dir, control, close };
+  }
+
+  it('stops a running helper through runner cancellation and frees its account', async () => {
+    const h = await controlled();
+    try {
+      expect(await h.control({ task: 'task.md', action: 'stop' })).toMatchObject({ ok: true });
+      await h.idle(() => h.helper.status === 'idle');
+      expect(h.pool.get('b').busyRuns).toBe(0);
+      expect(h.engine.teamStatus(h.cwd)).toContain('[stopped] Task');
+      expect(h.lead.status).toBe('working');
+      expect(h.runs).toHaveLength(2);
+    } finally { await h.close(); }
+  });
+
+  it('cancels a queued hand-off without starting it', async () => {
+    const h = await controlled();
+    try {
+      fs.writeFileSync(path.join(h.dir, 'queued.md'), '# Queued\nFiles: other.ts');
+      await h.idle(() => h.engine.threads.some((t) => t.title === 'Queued'));
+      const queued = h.engine.threads.find((t) => t.title === 'Queued')!;
+      expect(queued.status).toBe('waiting');
+      expect(await h.control({ task: 'queued.md', action: 'stop' })).toMatchObject({ ok: true });
+      expect(queued.status).toBe('idle');
+      expect(queued.pending).toBeUndefined();
+      await h.control({ task: 'task.md', action: 'stop' });
+      await h.idle(() => h.helper.status === 'idle');
+      expect(h.runs).toHaveLength(2);
+    } finally { await h.close(); }
+  });
+
+  it('stopping a helper also cancels its queued descendants', async () => {
+    const h = await controlled();
+    try {
+      const childDir = path.join(h.work, 'handoff', h.helper.id);
+      fs.mkdirSync(childDir, { recursive: true });
+      fs.writeFileSync(path.join(childDir, 'child.md'), '# Child\nFiles: child.ts');
+      await h.idle(() => h.engine.threads.some((t) => t.title === 'Child'));
+      const child = h.engine.threads.find((t) => t.title === 'Child')!;
+      expect(child.status).toBe('waiting');
+      await h.control({ task: 'task.md', action: 'stop' });
+      await h.idle(() => h.helper.status === 'idle');
+      expect(child.stopped).toBe(true);
+      expect(child.status).toBe('idle');
+      expect(child.pending).toBeUndefined();
+      expect(h.runs).toHaveLength(2);
+    } finally { await h.close(); }
+  });
+
+  it('steers a running helper using the existing mid-turn path', async () => {
+    const steer = vi.fn(async () => true);
+    const h = await controlled(steer);
+    try {
+      expect(await h.control({ task: 'task.md', action: 'steer', message: 'Cover Unicode' })).toMatchObject({ ok: true });
+      expect(steer).toHaveBeenCalledWith(h.helper.runId, 'Cover Unicode', 'message from you');
+      expect(h.helper.status).toBe('working');
+      expect(h.runs).toHaveLength(2);
+    } finally { await h.close(); }
+  });
+
+  it('falls back to stop-and-resume when mid-turn steering is unsupported', async () => {
+    const h = await controlled(vi.fn(async () => false));
+    try {
+      await h.control({ task: 'task.md', action: 'steer', message: 'Cover Unicode' });
+      await h.idle(() => h.runs.length === 3);
+      expect(h.runs[2].prompt).toContain('Cover Unicode');
+      expect(h.runs[2].account.id).toBe('b');
+    } finally { await h.close(); }
+  });
+
+  it('an explicit stop wins over a pending steering fallback and background wake', async () => {
+    let finishSteer!: (sent: boolean) => void;
+    const h = await controlled(vi.fn(() => new Promise<boolean>((resolve) => { finishSteer = resolve; })));
+    try {
+      await h.control({ task: 'task.md', action: 'steer', message: 'Change scope' });
+      await h.control({ task: 'task.md', action: 'stop' });
+      finishSteer(false);
+      await h.idle(() => h.helper.status === 'idle');
+      expect(h.helper.queue).toEqual([]);
+      expect(h.runs).toHaveLength(2);
+      expect(h.engine.wake('b', h.helper.session!.id)).toBe(false);
+    } finally { await h.close(); }
+  });
+
+  it('restarts through a fresh hand-off after stop, without replaying old commands', async () => {
+    const h = await controlled();
+    try {
+      await h.control({ task: 'task.md', action: 'stop' });
+      await h.idle(() => h.helper.status === 'idle');
+      fs.writeFileSync(path.join(h.dir, 'retry.md'), '# Retry\nFiles: parser.ts\nContinue from existing work');
+      await h.idle(() => h.runs.length === 3);
+      expect(h.runs[2].account.id).toBe('b');
+      expect(h.runs[2].prompt).toContain('Continue from existing work');
+      expect(h.helper.stopped).toBe(true);
+    } finally { await h.close(); }
+  });
+
+  it('probes bounded live output, reported file activity, agent and elapsed time', async () => {
+    const h = await controlled();
+    try {
+      h.runs[1].onText('→ Edit parser.ts\nWorking on Unicode\n');
+      expect(await h.control({ task: 'task.md', action: 'probe' })).toMatchObject({ ok: true });
+      const statusFile = path.join(h.dir, 'task.status.json');
+      const probe = JSON.parse(fs.readFileSync(statusFile, 'utf8'));
+      expect(probe).toMatchObject({ status: 'working', agent: 'b', accountId: 'b' });
+      expect(probe.elapsedMs).toBeGreaterThan(0);
+      expect(probe.outputTail).toContain('Working on Unicode');
+      expect(probe.reportedFileActivity.join()).toContain('parser.ts');
+      h.runs[1].onText('x'.repeat(30000));
+      await h.idle(() => JSON.parse(fs.readFileSync(statusFile, 'utf8')).outputTail.length === 24000);
+      expect(JSON.parse(fs.readFileSync(statusFile, 'utf8')).outputTail).toHaveLength(24000);
+      expect(h.engine.threads).toHaveLength(2); // status and ack files never become tasks
+    } finally { await h.close(); }
+  });
+
+  it('rejects commands targeting another lead or traversing directories', async () => {
+    const h = await controlled();
+    try {
+      expect(await h.control({ task: '../task.md', action: 'stop' })).toMatchObject({ ok: false });
+      const outsider = h.engine.newThread(h.cwd);
+      const outsiderDir = path.join(h.work, 'handoff', outsider.id);
+      fs.mkdirSync(outsiderDir, { recursive: true });
+      const cmd = path.join(outsiderDir, 'bad.control.json');
+      fs.writeFileSync(cmd, JSON.stringify({ task: 'task.md', action: 'stop' }));
+      await h.idle(() => fs.existsSync(cmd.replace(/\.json$/, '.result.json')));
+      expect(JSON.parse(fs.readFileSync(cmd.replace(/\.json$/, '.result.json'), 'utf8')).ok).toBe(false);
+      expect(h.helper.status).toBe('working');
+    } finally { await h.close(); }
+  });
+});
+
 describe('harmonic delegation', () => {
   it('a lead spins off a helper by writing a hand-off file; a free agent does it and reports back', async () => {
     let release!: () => void;

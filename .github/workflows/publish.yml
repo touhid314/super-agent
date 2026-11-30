@@ -31,7 +31,20 @@ jobs:
         run: npm run typecheck
 
       - name: Test
-        run: npm test
+        run: |
+          npm test -- --reporter=json --outputFile="$RUNNER_TEMP/tests.json" || {
+            node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          const report = JSON.parse(fs.readFileSync(`${process.env.RUNNER_TEMP}/tests.json`, 'utf8'));
+          const escape = (s) => s.replaceAll('%', '%25').replaceAll('\r', '%0D').replaceAll('\n', '%0A');
+          for (const file of report.testResults ?? []) {
+            const failures = (file.assertionResults ?? []).filter((t) => t.status === 'failed');
+            for (const test of failures) console.log(`::error::${escape(`${test.fullName}\n${test.failureMessages.join('\n')}`)}`);
+            if (file.status === 'failed' && !failures.length) console.log(`::error::${escape(`${file.name}\n${file.message ?? 'Test file failed'}`)}`);
+          }
+          NODE
+            exit 1
+          }
 
       - name: Build
         run: npm run build

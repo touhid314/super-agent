@@ -69,7 +69,8 @@ export class ChangeTracker {
           return { path: p.join('\t'), add: binary ? 0 : Number(add), del: binary ? 0 : Number(del), ...(binary ? { binary } : {}) };
         });
       const changed = after && files.length ? { before, after, files } : undefined;
-      await this.retire(cwd, before, changed);
+      // A failed snapshot just turned tracking off and removed the store: nothing left to clean up.
+      if (after) await this.retire(cwd, before, changed);
       return changed;
     });
   }
@@ -126,7 +127,12 @@ export class ChangeTracker {
         }
       }
       await this.init(cwd);
-      await this.git(cwd, ['add', '-A', '--ignore-errors'], SNAPSHOT_TIMEOUT_MS);
+      // --ignore-errors still exits 1 for unreadable files. Tolerate only that known failure;
+      // fatal/index errors must never turn an old index into a seemingly current snapshot.
+      await this.git(cwd, ['add', '-A', '--ignore-errors'], SNAPSHOT_TIMEOUT_MS).catch((err: Error & { timedOut?: boolean }) => {
+        if (err.timedOut || /^fatal:/im.test(err.message) || !/^error: (?:open\(|unable to index file)/im.test(err.message)) throw err;
+        log('changes', `snapshot of ${cwd} left out some files: ${err.message.split('\n').find((l) => /^error|fatal/i.test(l)) ?? err.message.split('\n')[0]}`);
+      });
       const tree = (await this.git(cwd, ['write-tree'])).trim();
       if (!fs.existsSync(ok)) fs.writeFileSync(ok, '');
       return tree;
@@ -276,7 +282,8 @@ export class ChangeTracker {
     const full = ['-c', 'core.autocrlf=false', '-c', 'core.safecrlf=false', '-c', 'core.longpaths=true', '-c', 'core.quotepath=false', `--git-dir=${this.gitDir(cwd)}`, `--work-tree=${cwd}`, ...args];
     return new Promise((resolve, reject) => {
       const child = execFile('git', full, { cwd, timeout, windowsHide: true, maxBuffer: 256 * 1024 * 1024, encoding: raw ? 'buffer' : 'utf8' }, (err, stdout, stderr) => {
-        if (err) reject(new Error(`${String(stderr) || err.message}`));
+        if (err && (err.killed || err.signal)) reject(Object.assign(new Error(`git ${args[0]} timed out after ${Math.round(timeout / 1000)} s`), { timedOut: true }));
+        else if (err) reject(new Error(`${String(stderr) || err.message}`));
         else resolve(stdout as unknown as string);
       });
       if (input !== undefined) child.stdin?.end(input);

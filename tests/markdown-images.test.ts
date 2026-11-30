@@ -69,3 +69,19 @@ describe('local Markdown images', () => {
     expect(html).not.toContain('href="javascript:');
   });
 });
+
+describe('paths written as inline code', () => {
+  it('are links (absolute paths only; not commands or words)', () => {
+    const html = renderMarkdown('Open `C:\\Users\\me\\Desktop\\cktformer\\outputs` or `/home/touhid/PROJECTS/x` or `~/a/b`; run `/btw hi`, `npm test`.');
+    expect(html).toContain('<a href="C:\\Users\\me\\Desktop\\cktformer\\outputs" class="path-link"');
+    expect(html).toContain('<a href="/home/touhid/PROJECTS/x" class="path-link"');
+    expect(html).toContain('<a href="~/a/b" class="path-link"');
+    expect(html).not.toContain('href="/btw');
+    expect(html).not.toContain('href="npm');
+  });
+
+  it('are not wrapped twice inside a link', () => {
+    const html = renderMarkdown('[`C:\\a\\b`](C:/a/b)');
+    expect(html.match(/<a /g)).toHaveLength(1);
+  });
+});

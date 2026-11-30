@@ -1,3 +1,4 @@
+import os from 'node:os';
 import path from 'node:path';
 
 export interface FileTarget {
@@ -32,11 +33,21 @@ export function fileTarget(href: string, base?: string): FileTarget | undefined 
     /* a literal % in the name */
   }
   if (/^\/[a-z]:[\\/]/i.test(s)) s = s.slice(1); // /c:/Users/… on Windows
+  if (/^~(?:[\\/]|$)/.test(s)) s = path.join(os.homedir(), s.slice(1)); // ~/… (the home folder)
   if (!path.isAbsolute(s)) {
     if (!base) return undefined;
     s = path.resolve(base, s);
   }
   return { file: path.normalize(s), line, endLine };
+}
+
+/** How to show a folder in this machine's file manager (Explorer, Finder…), without a shell. */
+export function folderCommand(dir: string, platform: NodeJS.Platform = process.platform): [string, string[]] | undefined {
+  if (!dir || /[\r\n]/.test(dir)) return undefined;
+  if (platform === 'win32') return ['explorer.exe', [dir]];
+  if (platform === 'darwin') return ['open', [dir]];
+  if (platform === 'linux') return ['xdg-open', [dir]];
+  return undefined;
 }
 
 /**

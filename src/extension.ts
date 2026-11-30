@@ -20,7 +20,7 @@ import { CliUpdater } from './core/agents/updater';
 import { Engine } from './engine/engine';
 import { FileStore, TelegramRelay, uniqueIn } from './telegram';
 import { configureLog, log as trace } from './core/log';
-import { browserCommand, fileTarget } from './links';
+import { browserCommand, fileTarget, folderCommand } from './links';
 import { markdownImages } from './markdown-images';
 import { createVoice } from './voice';
 import { listModels, modelInfo, type ModelOption } from './engine/models';
@@ -937,7 +937,7 @@ export function activate(context: vscode.ExtensionContext): void {
         const t = fileTarget(m.url, cwd());
         if (!t || !fs.existsSync(t.file)) return;
         const uri = vscode.Uri.file(t.file);
-        if (fs.statSync(t.file).isDirectory()) return void vscode.commands.executeCommand('revealInExplorer', uri);
+        if (fs.statSync(t.file).isDirectory()) return openFolder(t.file);
         if (/\.(?:png|jpe?g|gif|webp|bmp|avif|svg)$/i.test(t.file)) return void vscode.commands.executeCommand('vscode.open', uri);
         const selection = t.line ? new vscode.Range(t.line - 1, 0, (t.endLine ?? t.line) - 1, 0) : undefined;
         return void vscode.window.showTextDocument(uri, { preview: true, selection });
@@ -1062,6 +1062,29 @@ function html(webview: vscode.Webview, root: vscode.Uri): string {
   return `<!doctype html><html><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}'; img-src ${webview.cspSource} data:;">
 <link rel="stylesheet" href="${css}"></head><body><div id="root"></div><script nonce="${nonce}" src="${js}"></script></body></html>`;
+}
+
+/**
+ * A folder link: shown in the system file manager, and selected in VS Code's explorer when it is in the workspace.
+ * ("Reveal in explorer" alone did nothing for a folder outside the workspace.) On a remote host the file manager is
+ * out of reach: a folder outside the workspace opens in a new VS Code window instead.
+ */
+function openFolder(dir: string): void {
+  const uri = vscode.Uri.file(dir);
+  const inWorkspace = !!vscode.workspace.getWorkspaceFolder(uri);
+  if (inWorkspace) void vscode.commands.executeCommand('revealInExplorer', uri);
+  const cmd = vscode.env.remoteName ? undefined : folderCommand(dir);
+  const fallback = () => {
+    if (!inWorkspace) void vscode.commands.executeCommand('vscode.openFolder', uri, { forceNewWindow: true });
+  };
+  if (!cmd) return fallback();
+  try {
+    const child = spawn(cmd[0], cmd[1], { detached: true, stdio: 'ignore', windowsHide: false });
+    child.once('error', fallback);
+    child.unref();
+  } catch {
+    fallback();
+  }
 }
 
 /** A web link, in the default browser: directly on this machine, through VS Code when the extension runs remotely. */

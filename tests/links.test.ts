@@ -51,3 +51,18 @@ describe('browserCommand', () => {
     expect(browserCommand('https://x.org/" & calc', 'win32')).toBeUndefined();
   });
 });
+
+describe('folder links', () => {
+  it('open in the system file manager without a shell', async () => {
+    const { folderCommand } = await import('../src/links');
+    expect(folderCommand(String.raw`C:\a b\c`, 'win32')).toEqual(['explorer.exe', [String.raw`C:\a b\c`]]);
+    expect(folderCommand('/home/a', 'darwin')).toEqual(['open', ['/home/a']]);
+    expect(folderCommand('/home/a', 'linux')).toEqual(['xdg-open', ['/home/a']]);
+    expect(folderCommand('a\nb', 'linux')).toBeUndefined();
+  });
+
+  it('resolve ~ to the home folder', async () => {
+    const os = await import('node:os');
+    expect(fileTarget('~/projects/x')?.file).toBe(path.join(os.homedir(), 'projects', 'x'));
+  });
+});

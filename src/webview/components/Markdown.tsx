@@ -31,6 +31,24 @@ md.renderer.rules.image = (tokens, index, options, env, renderer) => {
   return renderImage(tokens, index, options, env, renderer);
 };
 
+/**
+ * An absolute file or folder path written as inline code (`C:\a\b`, `/home/a/b`, `~/a`, `\\server\share`): agents
+ * cite paths that way as often as with links, so it is clickable too (the extension opens it only if it exists).
+ */
+export function looksLikePath(text: string): boolean {
+  const s = text.trim();
+  if (!s || s.length > 1000 || /[\r\n<>"|?*]/.test(s)) return false;
+  return /^[a-z]:[\\/]/i.test(s) || /^\\\\[^\\\s]+\\/.test(s) || /^~?\/[^\s/]+\//.test(s) || /^file:\/\//i.test(s);
+}
+const renderCode = md.renderer.rules.code_inline!;
+md.renderer.rules.code_inline = (tokens, index, options, env, renderer) => {
+  const code = renderCode(tokens, index, options, env, renderer);
+  const text = tokens[index].content;
+  // Not inside a link already (markdown-it renders link_open before the code).
+  const inLink = tokens.slice(0, index).reduce((n, t) => n + (t.type === 'link_open' ? 1 : t.type === 'link_close' ? -1 : 0), 0) > 0;
+  return looksLikePath(text) && !inLink ? `<a href="${md.utils.escapeHtml(text.trim())}" class="path-link" title="Open">${code}</a>` : code;
+};
+
 export function renderMarkdown(text: string, images: MarkdownImages = {}): string {
   return md.render(text, { images });
 }

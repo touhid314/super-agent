@@ -57,10 +57,15 @@ interface TurnCtx {
   sessionId?: string;
   resolve: (r: RunResult) => void;
   /**
-   * Claude Code: our message isn't being worked on yet. It echoes each message as it starts on it
-   * (--replay-user-messages); turns that end before that (a queued background-task notice, say) aren't ours.
+   * Claude Code: our messages it hasn't started on yet (the prompt, and any sent while it works). It echoes each one
+   * as it takes it in (--replay-user-messages); a turn that ends before then (a queued background-task notice, or the
+   * answer it was finishing when a message arrived) isn't the end of ours.
    */
-  awaitingEcho?: boolean;
+  unechoed?: number;
+  /** Claude Code: it has taken in our prompt (anything that ends before then is not our turn's). */
+  started?: boolean;
+  /** Claude Code: an answer it finished before taking in a message sent meanwhile; kept ahead of the final one. */
+  earlier?: string;
   /** Background work still running when the turn ended (Claude Code). */
   background?: string[];
   agyOutput?: AgyTurnOutput;
@@ -312,9 +317,20 @@ export class HotAgents {
       for (const line of this.takeHeld(proc)) if (!isTurnEnd(proc, line)) this.onStreamLine(proc, line);
       const message = { role: 'user', content: req.prompt };
       // (A built-in command like /context runs locally and is never echoed: its result is ours straight away.)
-      if (req.account.kind === 'claude' && !req.command) t.awaitingEcho = true;
+      if (req.account.kind === 'claude' && !req.command) t.unechoed = 1;
       const line = req.account.kind === 'claude' ? { type: 'user', message } : { event: 'user', message };
       proc.child.stdin?.write(JSON.stringify(line) + '\n');
+      // Claude Code takes a message sent while it works at its next step and folds it into the same turn. Stopping
+      // the process instead would also kill its background work (a render, a long download): the resumed session
+      // then only gets "didn't finish before the previous session ended" notices and has to start that work again.
+      if (req.account.kind === 'claude' && !req.command)
+        this.steerable.set(req.runId, async (text, label) => {
+          if (proc.turn !== t || proc.dead || !proc.child.stdin?.writable) return false;
+          t.unechoed = (t.unechoed ?? 0) + 1;
+          proc.child.stdin.write(JSON.stringify({ type: 'user', message: { role: 'user', content: text } }) + '\n');
+          this.emit(t, `\n→ ${label}\n`); // in the activity: who the inserted message is from
+          return true;
+        });
     });
   }
 
@@ -407,7 +423,10 @@ export class HotAgents {
     if (!t) return this.onIdleLine(p, line);
     if (/"name"\s*:\s*"Monitor"|"run_in_background"\s*:\s*true/.test(line)) p.background = true;
     t.sessionId ??= p.sessionId;
-    if (t.awaitingEcho && /"isReplay"\s*:\s*true/.test(line)) t.awaitingEcho = false; // it starts on our message now
+    if (t.unechoed && /"isReplay"\s*:\s*true/.test(line)) {
+      t.unechoed--; // it takes in one of our messages now
+      t.started = true;
+    }
     if (p.account.kind === 'claude' && /^\s*\{"type"\s*:\s*"control_request"/.test(line)) return void this.onClaudeRequest(p, t, line);
     const r = p.account.kind === 'claude' ? renderClaudeEvent(line) : t.agyOutput!.render(line);
     if ('activity' in r && r.activity && !t.asking) this.arm(t, t.req.timeoutMs);
@@ -415,8 +434,13 @@ export class HotAgents {
     if (r.final === undefined) return; // not the end of the turn yet
     // A turn Claude ran before getting to our message (e.g. a notice about a background task cut off by the restart).
     // (An error still ends it: a failure must not leave the turn waiting.)
-    if (t.awaitingEcho && !/"is_error"\s*:\s*true/.test(line)) return log('hot', `${p.account.label}: a queued turn ended before ours; waiting for ours`, { run: t.req.runId });
-    t.final = r.final;
+    // A message sent while it worked can also arrive as it gives its answer: that answer is kept, and the turn goes on
+    // until it has answered the message too.
+    if (t.unechoed && !/"is_error"\s*:\s*true/.test(line)) {
+      if (t.started && r.final.trim()) t.earlier = [t.earlier, r.final.trim()].filter(Boolean).join('\n\n');
+      return log('hot', `${p.account.label}: a turn ended before it took in our message; waiting for its answer`, { run: t.req.runId });
+    }
+    t.final = t.earlier && r.final ? `${t.earlier}\n\n${r.final}` : r.final;
     t.background = p.tasks?.length ? p.tasks : undefined;
     p.turn = undefined;
     p.lastUsed = Date.now();

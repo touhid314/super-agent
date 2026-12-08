@@ -52,6 +52,8 @@ export interface AccountUsage {
   measuredAt?: number;
   /** Agent runs Super-Agent started on this account today. */
   runsToday: number;
+  /** Free full quota resets the provider granted (Codex "rate limit reset credits"), not the regular window refills. */
+  resetCredits?: { available: number; nextExpiresAt?: number; title?: string };
   note?: string;
 }
 

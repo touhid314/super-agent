@@ -161,7 +161,8 @@ Claude Code · work        Codex · personal
 ```
 
 - Usage left for every account, for both the 5-hour and the weekly window.
-- When each limit resets.
+- Account chips show available free full resets granted to Codex accounts. Hover for the next expiry; redeem them in the Codex app.
+- Regular quota refill times stay in the usage panel and hover text.
 - The same numbers in the status bar tooltip.
 
 ## Built for VS Code

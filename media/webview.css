@@ -373,3 +373,4 @@ i.week { background: #58a6ff; }
 .recent-name { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .thread-history { border: 0; padding: 0; background: transparent; cursor: pointer; font: inherit; }
 .thread-history:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: 2px; }
+.u-credits { font-size: 0.9em; color: var(--vscode-charts-green, #4ec9b0); margin-top: 2px; }

@@ -7,8 +7,8 @@ import { useSlashMenu } from './components/SlashMenu';
 import type { RunChanges, Thread } from '../engine/types';
 import { TelegramCard, type TelegramView } from './telegram';
 import type { MarkdownImages } from '../markdown-images';
-import { nextReset, settleWindow } from '../core/usage-windows';
-import { resetsIn, resetTitle } from './usage-display';
+import { settleWindow } from '../core/usage-windows';
+import { creditsTitle, resetsIn, resetTitle } from './usage-display';
 
 declare function acquireVsCodeApi(): { postMessage(m: unknown): void; getState(): any; setState(s: any): void };
 const vscode = acquireVsCodeApi();
@@ -511,6 +511,11 @@ function App() {
                     </div>,
                   ];
                 })}
+                {!!state.usage[a.id]?.resetCredits?.available && (
+                  <div className="u-credits" title={creditsTitle(state.usage[a.id].resetCredits!)}>
+                    {state.usage[a.id].resetCredits!.available} free full reset{state.usage[a.id].resetCredits!.available === 1 ? '' : 's'} available
+                  </div>
+                )}
                 {!state.usage[a.id]?.windows.length && <div className="muted">{state.usage[a.id]?.note ?? 'No limit data'}</div>}
                 {!!state.usage[a.id]?.windows.length && state.usage[a.id]?.note && <div className="muted">Last reported usage. {state.usage[a.id].note}</div>}
               </div>
@@ -622,10 +627,12 @@ function Member({ a, model, st, u }: { a: Account; model?: { id: string; name: s
   const busy = (st?.busyRuns ?? 0) > 0;
   const windows = (u?.windows ?? []).map((w) => settleWindow(w)).filter((w) => !w.other).sort((x, y) => (x.label.startsWith('week') ? 1 : 0) - (y.label.startsWith('week') ? 1 : 0));
   const out = st?.login === 'signed-out' || (st?.cooldownUntil ?? 0) > Date.now() || windows.some((w) => w.percent >= 100);
-  const reset = nextReset(windows);
+  // The chip shows only the provider's free full resets; regular window refill times stay in the hover text.
+  const credits = u?.resetCredits;
+  const creditsTip = credits?.available ? creditsTitle(credits) : undefined;
   // Account labels are "Claude · name"; the first line already names the agent, so show just the account.
   const account = a.label.replace(/^[^·]+·\s*/, '');
-  const tip = `${KIND_SHORT[a.kind]} · ${name}${model?.isDefault ? ' (CLI default)' : ''}\nAccount: ${account}${st?.email ? ` (${st.email})` : ''}\n${a.role === 'off' ? 'Off the team' : a.role === 'master' ? 'Preferred lead' : 'On the team'}${busy ? ' · working' : ''}${out ? ` · ${st?.lastError ?? 'unavailable'}` : ''}\n${windows.map((w) => `${w.label}: ${Math.round(100 - w.percent)}% left${w.resetsAt ? `; ${resetsIn(w.resetsAt)}; ${resetTitle(w.resetsAt)}` : ''}`).join('\n')}\nClick: ${a.role === 'off' ? 'add to' : 'remove from'} team`;
+  const tip = `${KIND_SHORT[a.kind]} · ${name}${model?.isDefault ? ' (CLI default)' : ''}\nAccount: ${account}${st?.email ? ` (${st.email})` : ''}\n${a.role === 'off' ? 'Off the team' : a.role === 'master' ? 'Preferred lead' : 'On the team'}${busy ? ' · working' : ''}${out ? ` · ${st?.lastError ?? 'unavailable'}` : ''}\n${windows.map((w) => `${w.label}: ${Math.round(100 - w.percent)}% left${w.resetsAt ? `; ${resetsIn(w.resetsAt)}; ${resetTitle(w.resetsAt)}` : ''}`).join('\n')}${creditsTip ? `\n${creditsTip}` : ''}\nClick: ${a.role === 'off' ? 'add to' : 'remove from'} team`;
   return (
     <span className={`chip ${a.role} ${busy ? 'busy' : ''} ${out ? 'out' : ''}`}>
       <button className="main" title={tip} onClick={() => send({ type: 'toggleTeam', id: a.id })}>
@@ -639,7 +646,7 @@ function Member({ a, model, st, u }: { a: Account; model?: { id: string; name: s
               </span>
             ))}
           </span>
-          {reset && <span className="member-reset" title={resetTitle(reset)}>{resetsIn(reset)}</span>}
+          {!!credits?.available && <span className="member-reset" title={creditsTip}>{credits.available} free reset{credits.available === 1 ? '' : 's'}</span>}
         </span>
       </button>
       <button className="act" title="Model, reasoning effort, sign out" onClick={() => send({ type: 'pickModel', id: a.id })}>

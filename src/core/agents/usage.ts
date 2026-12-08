@@ -11,10 +11,11 @@ import { resetTimestamp, settleWindow as settle } from '../usage-windows';
 const HOME = os.homedir();
 const CLAUDE_MIN_INTERVAL_MS = 2 * 60000;
 const CLAUDE_BACKOFF_MS = 10 * 60000;
+const CODEX_CREDITS_INTERVAL_MS = 10 * 60000;
 
 /**
  * Usage limits per account.
- * - Codex: the latest `rate_limits` event in the account's own session logs (no network; as of its last run).
+ * - Codex: quota windows from its own session logs; free full resets from its account's read-only endpoint.
  * - Claude: the same OAuth usage endpoint Claude Code's /usage screen reads, with the account's own login.
  * - Antigravity: the CLI's own `/usage` command (local, no model call): per model group, 5-hour and weekly limits.
  */
@@ -24,6 +25,9 @@ export class UsageService {
   /** Claude usage requests: when each account was last asked, and until when to back off after a 429. */
   private fetchedAt = new Map<string, number>();
   private backoffUntil = new Map<string, number>();
+  /** Codex free reset credits per account, and when they were last fetched. */
+  private credits = new Map<string, NonNullable<AccountUsage['resetCredits']>>();
+  private creditsAt = new Map<string, number>();
 
   constructor(
     private config: ConfigStore,
@@ -78,12 +82,25 @@ export class UsageService {
     } catch (err) {
       u = { windows: [], note: `Usage unavailable: ${(err as Error).message}` };
     }
+    if (acc.kind === 'codex') {
+      const now = Date.now();
+      if (force || now - (this.creditsAt.get(id) ?? 0) >= CODEX_CREDITS_INTERVAL_MS) {
+        this.creditsAt.set(id, now);
+        const credits = await codexResetCredits(acc).catch((err) => {
+          log('usage', `${acc.label}: reset credits unavailable: ${(err as Error).message}`);
+          return undefined;
+        });
+        if (credits) this.credits.set(id, credits);
+      }
+      const credits = this.credits.get(id);
+      if (credits) u = { ...u, resetCredits: credits };
+    }
     if (u.note) log('usage', `${acc.label}: ${u.note}`);
     if (u.note?.includes('HTTP 429')) this.backoffUntil.set(id, Date.now() + CLAUDE_BACKOFF_MS);
     const prev = this.usage.get(id);
     if (!u.windows.length && /^(Usage unavailable|Login token expired|Antigravity did not report|No usage reported)/.test(u.note ?? '') && prev?.windows.length) {
       // One failed check shouldn't blank the panel: keep the last numbers we had.
-      this.usage.set(id, { ...prev, note: u.note, windows: prev.windows.map((w) => settle(w)), runsToday: this.runsToday(id) });
+      this.usage.set(id, { ...prev, note: u.note, windows: prev.windows.map((w) => settle(w)), resetCredits: u.resetCredits ?? prev.resetCredits, runsToday: this.runsToday(id) });
       this.onChange();
       return;
     }
@@ -159,6 +176,37 @@ export function codexUsage(acc: Account): Omit<AccountUsage, 'runsToday'> {
     }
   }
   return { windows: [], note: checked ? 'No usage reported yet' : 'No Codex runs yet on this account', measuredAt };
+}
+
+/**
+ * Free full resets OpenAI grants a Codex account ("Full reset (Weekly + 5 hr)"), from the same endpoint the Codex
+ * app reads, with the account's own ChatGPT login. Undefined when the account has no ChatGPT login (API key).
+ */
+export async function codexResetCredits(acc: Account): Promise<AccountUsage['resetCredits']> {
+  if (acc.auth === 'apiKey') return undefined;
+  const home = acc.home ?? path.join(HOME, '.codex');
+  let tokens: { access_token?: string; account_id?: string } | undefined;
+  try {
+    tokens = JSON.parse(fs.readFileSync(path.join(home, 'auth.json'), 'utf8'))?.tokens;
+  } catch {
+    return undefined;
+  }
+  if (!tokens?.access_token) return undefined;
+  const res = await fetch('https://chatgpt.com/backend-api/wham/rate-limit-reset-credits', {
+    headers: { Authorization: `Bearer ${tokens.access_token}`, ...(tokens.account_id ? { 'ChatGPT-Account-Id': tokens.account_id } : {}), originator: 'codex_cli_rs' },
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return parseResetCredits(await res.json());
+}
+
+export function parseResetCredits(data: any, now = Date.now()): NonNullable<AccountUsage['resetCredits']> {
+  const live = (Array.isArray(data?.credits) ? data.credits : []).filter((c: any) => {
+    const exp = Date.parse(c?.expires_at);
+    return c?.status === 'available' && c?.is_supported_by_plan !== false && !(exp <= now);
+  });
+  const expiries = live.map((c: any) => Date.parse(c.expires_at)).filter((t: number) => Number.isFinite(t));
+  return { available: live.length, nextExpiresAt: expiries.length ? Math.min(...expiries) : undefined, title: live[0]?.title || undefined };
 }
 
 function findKey(obj: unknown, key: string): unknown {

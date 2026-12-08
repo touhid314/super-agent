@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { agyWindows, claudeWindows, codexUsage, UsageService } from '../src/core/agents/usage';
+import { agyWindows, claudeWindows, codexUsage, codexResetCredits, parseResetCredits, UsageService } from '../src/core/agents/usage';
 import { nextReset, resetTimestamp, settleWindow } from '../src/core/usage-windows';
 import { resetsIn, resetTitle } from '../src/webview/usage-display';
 import type { ConfigStore } from '../src/core/store/config';
@@ -141,5 +141,48 @@ describe('Antigravity /usage', () => {
     expect(agyWindows(groups, 'gemini-3.8-flash').map((x) => !!x.other)).toEqual([false, false, true, true]);
     expect(agyWindows(groups, 'claude-sonnet-4-6').map((x) => !!x.other)).toEqual([true, true, false, true]);
     expect(agyWindows(groups, 'gemini-4-argon').map((x) => !!x.other)).toEqual([true, true, true, false]);
+  });
+});
+
+describe('codex free reset credits', () => {
+  it('counts available, unexpired credits and the soonest expiry', () => {
+    const now = Date.parse('2026-11-30T12:00:00Z');
+    const c = parseResetCredits({
+      credits: [
+        { status: 'available', is_supported_by_plan: true, expires_at: '2026-12-12T21:56:27Z', title: 'Full reset (Weekly + 5 hr)' },
+        { status: 'available', is_supported_by_plan: true, expires_at: '2026-12-01T22:38:42Z', title: 'Full reset (Weekly + 5 hr)' },
+        { status: 'redeemed', expires_at: '2026-12-20T00:00:00Z' },
+        { status: 'available', expires_at: '2026-11-29T00:00:00Z' },
+        { status: 'available', is_supported_by_plan: false, expires_at: '2026-12-20T00:00:00Z' },
+      ],
+    }, now);
+    expect(c.available).toBe(2);
+    expect(c.nextExpiresAt).toBe(Date.parse('2026-12-01T22:38:42Z'));
+    expect(c.title).toBe('Full reset (Weekly + 5 hr)');
+  });
+  it('treats a missing list as none', () => {
+    expect(parseResetCredits({}).available).toBe(0);
+  });
+});
+
+
+describe('Codex reset credit requests', () => {
+  it('uses only the selected account login and a read-only request', async () => {
+    const home = tempHome();
+    fs.writeFileSync(path.join(home, 'auth.json'), JSON.stringify({ tokens: { access_token: 'selected-account-token', account_id: 'selected-account-id' } }));
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ credits: [{ status: 'available', expires_at: '2099-01-01T00:00:00Z' }] }) });
+    vi.stubGlobal('fetch', fetchMock);
+    expect((await codexResetCredits(acc(home)))?.available).toBe(1);
+    expect(fetchMock).toHaveBeenCalledWith('https://chatgpt.com/backend-api/wham/rate-limit-reset-credits', expect.objectContaining({ headers: expect.objectContaining({ Authorization: 'Bearer selected-account-token', 'ChatGPT-Account-Id': 'selected-account-id' }) }));
+    expect(fetchMock.mock.calls[0][1].method).toBeUndefined();
+  });
+  it('does not query reset credits for API-key or unsigned-in accounts', async () => {
+    const home = tempHome();
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    expect(await codexResetCredits(acc(home))).toBeUndefined();
+    fs.writeFileSync(path.join(home, 'auth.json'), JSON.stringify({ tokens: { access_token: 'old-subscription-login' } }));
+    expect(await codexResetCredits({ ...acc(home), auth: 'apiKey' })).toBeUndefined();
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });

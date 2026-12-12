@@ -801,7 +801,8 @@ export class Engine {
         this.sys(t, `${acc.label} ${res.rateLimited ? 'is out of usage' : 'is unavailable'}${next ? `: handing the task over to ${next.label}, with the full context.` : '.'}`);
       }
       t.status = 'idle';
-      this.schedule(t, `You are taking over mid-task because the previous agent stopped (${res.rateLimited ? 'usage limit' : 'unavailable'}). Continue exactly where it left off and finish this request:\n\n${prompt}`, next);
+      const original = prompt.replace(/^(?:You are taking over mid-task because the previous agent stopped \((?:usage limit|unavailable)\)\. Continue exactly where it left off and finish this request:\n\n)+/, '');
+      this.schedule(t, `You are taking over mid-task because the previous agent stopped (${res.rateLimited ? 'usage limit' : 'unavailable'}). Continue exactly where it left off and finish this request:\n\n${original}`, next);
     } else if (!res.finalText && res.error && OUTDATED.test(res.error) && this.d.updateCli && !t.cliUpdated) {
       // The CLI itself is too old (the provider says so): show why, update it, and run the turn again on it.
       t.cliUpdated = true;

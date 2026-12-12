@@ -273,6 +273,15 @@ describe("the lead's slash commands", () => {
 });
 
 describe('seamless hand-over when usage runs out', () => {
+  it('keeps one takeover instruction across successive exhausted accounts', async () => {
+    const h = setup([acc('a', 'codex', 'master'), acc('b', 'codex'), acc('c', 'codex')], async req =>
+      req.account.id === 'c' ? ok('done', 'sc') : { code: 1, finalText: '', rateLimited: true, cancelled: false, timedOut: false });
+    const t = h.engine.send(undefined, 'finish the release', h.cwd);
+    await h.idle(() => msgs(t, 'agent').length > 0);
+    expect(h.runs[2].prompt.match(/taking over mid-task/g)).toHaveLength(1);
+    expect(h.runs[2].prompt).toContain('finish the release');
+  });
+
   it('a free agent continues with a context brief (different CLI)', async () => {
     const h = setup([acc('a', 'codex', 'master'), acc('c', 'claude')], async (req) =>
       req.account.id === 'a' ? { code: 1, finalText: '', sessionId: 'sa', rateLimited: true, cancelled: false, timedOut: false } : ok('finished it', 'sc'),

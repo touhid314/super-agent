@@ -22,6 +22,44 @@ function codexHome(lines: unknown[]): string {
 const acc = (home: string) => ({ id: 'c', kind: 'codex' as const, label: 'c', home, role: 'worker' as const, createdAt: 0 });
 
 describe('codex usage', () => {
+  it('reads each login independently of copied sessions and never displays expired quota as full', async () => {
+    vi.useFakeTimers();
+    const home = codexHome([{ payload: { rate_limits: { primary: { used_percent: 0, window_minutes: 300 } } } }]);
+    fs.writeFileSync(path.join(home, 'auth.json'), JSON.stringify({ tokens: { access_token: 'test', account_id: 'unique' } }));
+    const account = acc(home);
+    const service = new UsageService({ account: () => account } as unknown as ConfigStore, { all: () => [] }, () => {});
+    const reset = Date.now() + 60000;
+    const fetchMock = vi.fn().mockResolvedValueOnce({ ok: true, json: async () => ({ rate_limit: {
+      primary_window: { limit_window_seconds: 18000, used_percent: 100, reset_at: reset / 1000 },
+      secondary_window: { limit_window_seconds: 604800, used_percent: 91, reset_after_seconds: 86400 }
+    } }) }).mockResolvedValue({ ok: false, status: 503 });
+    vi.stubGlobal('fetch', fetchMock);
+    await service.refresh('c');
+    expect(fetchMock.mock.calls[0][0]).toBe('https://chatgpt.com/backend-api/wham/usage');
+    expect(fetchMock.mock.calls[0][1].headers['ChatGPT-Account-Id']).toBe('unique');
+    expect(service.load('c')).toBe(100);
+    expect(service.resetAt('c')).toBe(reset);
+    await service.refresh('c');
+    expect(service.all().c.windows[0].resetsAt).toBe(reset);
+    vi.advanceTimersByTime(61000);
+    expect(service.all().c.windows.map(w => w.label)).toEqual(['week']);
+    expect(service.load('c')).toBe(91);
+  });
+
+  it('shows a workspace block even when the normal quota is unused', async () => {
+    const home = tempHome();
+    fs.writeFileSync(path.join(home, 'auth.json'), JSON.stringify({ tokens: { access_token: 'test' } }));
+    const service = new UsageService({ account: () => acc(home) } as unknown as ConfigStore, { all: () => [] }, () => {});
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => ({
+      rate_limit_reached_type: 'workspace_member_credits_depleted',
+      rate_limit: { primary_window: { used_percent: 0, limit_window_seconds: 18000, reset_after_seconds: 3600 } }
+    }) }));
+    await service.refresh('c');
+    expect(service.load('c')).toBe(100);
+    expect(service.all().c.windows[0].label).toBe('access');
+    expect(service.resetAt('c')).toBeUndefined();
+  });
+
   it('reads the latest rate limits from the session log', () => {
     const future = Math.floor(Date.now() / 1000) + 3600;
     const home = codexHome([

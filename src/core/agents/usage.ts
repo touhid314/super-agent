@@ -15,12 +15,13 @@ const CODEX_CREDITS_INTERVAL_MS = 10 * 60000;
 
 /**
  * Usage limits per account.
- * - Codex: quota windows from its own session logs; free full resets from its account's read-only endpoint.
+ * - Codex: live account quota, independent of resumed session logs; free full resets from its account's read-only endpoint.
  * - Claude: the same OAuth usage endpoint Claude Code's /usage screen reads, with the account's own login.
  * - Antigravity: the CLI's own `/usage` command (local, no model call): per model group, 5-hour and weekly limits.
  */
 export class UsageService {
   private usage = new Map<string, AccountUsage>();
+  private revision = new Map<string, number>();
   private timers = new Map<string, NodeJS.Timeout>();
   /** Claude usage requests: when each account was last asked, and until when to back off after a 429. */
   private fetchedAt = new Map<string, number>();
@@ -36,7 +37,7 @@ export class UsageService {
   ) {}
 
   all(): Record<string, AccountUsage> {
-    return Object.fromEntries([...this.usage].map(([id, u]) => [id, { ...u, windows: u.windows.map((w) => settle(w)) }]));
+    return Object.fromEntries([...this.usage].map(([id, u]) => [id, { ...u, windows: u.windows.filter(w => this.config.account(id)?.kind !== 'codex' || !w.resetsAt || w.resetsAt > Date.now()).map((w) => settle(w)) }]));
   }
 
   /** Highest usage across an account's windows (0-100); unknown = 0. */
@@ -45,10 +46,10 @@ export class UsageService {
     return u ? Math.max(0, ...u.windows.filter((w) => !w.other).map((w) => settle(w).percent)) : 0;
   }
 
-  /** When the account's exhausted (≥90%) limit window resets, if the provider told us. */
+  /** When the account's exhausted (100%) limit window resets, if the provider told us. */
   resetAt(id: string): number | undefined {
     // (A window whose reset time has passed counts as reset, even before the next check.)
-    const resets = (this.usage.get(id)?.windows ?? []).map((w) => settle(w)).filter((w) => !w.other && w.percent >= 90 && w.resetsAt).map((w) => w.resetsAt!);
+    const resets = (this.usage.get(id)?.windows ?? []).map((w) => settle(w)).filter((w) => !w.other && w.percent >= 100 && w.resetsAt).map((w) => w.resetsAt!);
     return resets.length ? Math.max(...resets) : undefined;
   }
 
@@ -76,13 +77,21 @@ export class UsageService {
     // The refresh button: an expired Claude login only renews when Claude Code makes a request, so make the
     // smallest one (one Haiku "OK", no tools, nothing saved) and let Claude Code renew and save its own token.
     if (acc.kind === 'claude' && force && claudeTokenExpired(acc)) await renewClaudeLogin(acc);
+    const revision = (this.revision.get(id) ?? 0) + 1;
+    this.revision.set(id, revision);
     let u: Omit<AccountUsage, 'runsToday'>;
     try {
-      u = acc.kind === 'codex' ? codexUsage(acc) : acc.kind === 'claude' ? await claudeUsage(acc) : await agyUsage(acc);
+      u = acc.kind === 'codex' ? await liveCodexUsage(acc) : acc.kind === 'claude' ? await claudeUsage(acc) : await agyUsage(acc);
     } catch (err) {
       u = { windows: [], note: `Usage unavailable: ${(err as Error).message}` };
     }
     if (acc.kind === 'codex') {
+      if (acc.auth === 'apiKey' && !u.windows.length && !this.usage.get(id)?.windows.length) {
+        // Resumed logs can be copied from another login. Never present them as a live reading.
+        const local = codexUsage(acc);
+        u = { ...local, windows: local.windows.filter(w => w.resetsAt && w.resetsAt > Date.now()),
+          note: 'Usage unavailable. Session estimates may belong to a different login.' };
+      }
       const now = Date.now();
       if (force || now - (this.creditsAt.get(id) ?? 0) >= CODEX_CREDITS_INTERVAL_MS) {
         this.creditsAt.set(id, now);
@@ -95,12 +104,13 @@ export class UsageService {
       const credits = this.credits.get(id);
       if (credits) u = { ...u, resetCredits: credits };
     }
+    if (this.revision.get(id) !== revision) return;
     if (u.note) log('usage', `${acc.label}: ${u.note}`);
     if (u.note?.includes('HTTP 429')) this.backoffUntil.set(id, Date.now() + CLAUDE_BACKOFF_MS);
     const prev = this.usage.get(id);
     if (!u.windows.length && /^(Usage unavailable|Login token expired|Antigravity did not report|No usage reported)/.test(u.note ?? '') && prev?.windows.length) {
       // One failed check shouldn't blank the panel: keep the last numbers we had.
-      this.usage.set(id, { ...prev, note: u.note, windows: prev.windows.map((w) => settle(w)), resetCredits: u.resetCredits ?? prev.resetCredits, runsToday: this.runsToday(id) });
+      this.usage.set(id, { ...prev, note: u.note, windows: acc.kind === 'codex' ? prev.windows : prev.windows.map((w) => settle(w)), resetCredits: u.resetCredits ?? prev.resetCredits, runsToday: this.runsToday(id) });
       this.onChange();
       return;
     }
@@ -183,6 +193,11 @@ export function codexUsage(acc: Account): Omit<AccountUsage, 'runsToday'> {
  * app reads, with the account's own ChatGPT login. Undefined when the account has no ChatGPT login (API key).
  */
 export async function codexResetCredits(acc: Account): Promise<AccountUsage['resetCredits']> {
+  const data = await codexRead(acc, 'rate-limit-reset-credits');
+  return data ? parseResetCredits(data) : undefined;
+}
+
+async function codexRead(acc: Account, endpoint: 'usage' | 'rate-limit-reset-credits') {
   if (acc.auth === 'apiKey') return undefined;
   const home = acc.home ?? path.join(HOME, '.codex');
   let tokens: { access_token?: string; account_id?: string } | undefined;
@@ -192,12 +207,37 @@ export async function codexResetCredits(acc: Account): Promise<AccountUsage['res
     return undefined;
   }
   if (!tokens?.access_token) return undefined;
-  const res = await fetch('https://chatgpt.com/backend-api/wham/rate-limit-reset-credits', {
+  const res = await fetch('https://chatgpt.com/backend-api/wham/' + endpoint, {
+    redirect: 'error',
     headers: { Authorization: `Bearer ${tokens.access_token}`, ...(tokens.account_id ? { 'ChatGPT-Account-Id': tokens.account_id } : {}), originator: 'codex_cli_rs' },
     signal: AbortSignal.timeout(15000),
   });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return parseResetCredits(await res.json());
+  return res.json();
+}
+
+export async function liveCodexUsage(acc: Account): Promise<Omit<AccountUsage, 'runsToday'>> {
+  const data = await codexRead(acc, 'usage') as any;
+  const limits = data?.rate_limit;
+  const windows: UsageWindow[] = [];
+  const measuredAt = Date.now();
+  for (const w of [limits?.primary_window, limits?.secondary_window]) {
+    if (!Number.isFinite(w?.used_percent)) continue;
+    const resetsAt = resetTimestamp(w.reset_at) ??
+      (Number.isFinite(w.reset_after_seconds) ? measuredAt + w.reset_after_seconds * 1000 : undefined);
+    if (resetsAt && resetsAt <= measuredAt) continue;
+    windows.push({ label: windowLabel(w.limit_window_seconds / 60),
+      percent: Math.min(100, Math.max(0, w.used_percent)), resetsAt });
+  }
+  const model = acc.model && data?.model_usage?.[acc.model];
+  // A model or workspace credit block can exist even with unused regular quota.
+  if (model?.available === false || ((limits?.allowed === false || limits?.limit_reached || data?.rate_limit_reached_type)
+      && !windows.some(w => w.percent >= 100))) {
+    windows.unshift({ label: 'access', percent: 100, resetsAt: resetTimestamp(model?.available_at) });
+  }
+  if (!windows.length) throw new Error('No current Codex limits reported');
+  return { windows, measuredAt, plan: data.plan_type };
+
 }
 
 export function parseResetCredits(data: any, now = Date.now()): NonNullable<AccountUsage['resetCredits']> {

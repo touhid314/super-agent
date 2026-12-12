@@ -32,7 +32,7 @@ section { flex: none; }
 .chip .main { padding-left: 4px; padding-right: 2px; }
 .chip .name { display: inline-flex; flex-direction: column; gap: 2px; max-width: 130px; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .member-reset { font-size: 10px; color: var(--vscode-descriptionForeground); font-weight: normal; }
-.chip:has(.member-reset) { height: 42px; }
+.chip:has(.member-reset) { height: auto; min-height: 42px; padding-block: 3px; }
 .chip .act { font-size: 10px; color: var(--vscode-descriptionForeground); opacity: 0.6; border-radius: 6px; padding: 0 4px; }
 .chip:hover .act { opacity: 1; }
 .chip .act:hover { color: var(--vscode-foreground); }

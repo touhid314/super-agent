@@ -492,7 +492,8 @@ function App() {
                   <span className={`u-team${a.role === 'off' ? '' : ' on'}`}>{a.role === 'master' ? '♛ lead' : a.role === 'off' ? 'off the team' : 'on the team'}</span>
                 </div>
                 <div className="muted u-acct">{a.label.replace(/^[^·]+·\s*/, '')}</div>
-                {(state.usage[a.id]?.windows ?? []).map((w) => settleWindow(w)).map((w, i, all) => {
+                {(state.status[a.id]?.cooldownUntil ?? 0) > Date.now() && <div>Usage limited, retry at {new Date(state.status[a.id]!.cooldownUntil!).toLocaleTimeString()}</div>}
+                {displayWindows(a, state.status[a.id], state.usage[a.id]).map((w, i, all) => {
                   // "5h · Gemini": the window in the row, the model group (Antigravity) as a heading above its rows.
                   const [win, group] = w.label.split(' · ');
                   return [
@@ -504,10 +505,10 @@ function App() {
                     <div key={w.label} className={`u-row${w.other ? ' other' : ''}`} title={w.other ? 'For models this agent is not using now' : undefined}>
                     <span>{win}</span>
                     <span className="u-bar">
-                      <i className={w.label.startsWith('week') ? 'week' : 'short'} style={{ width: `${Math.max(2, 100 - w.percent)}%` }} />
+                      <i className={w.label.startsWith('week') ? 'week' : 'short'} style={{ width: `${w.hiddenQuota ? 0 : Math.max(0, 100 - w.percent)}%` }} />
                     </span>
-                    <span>{Math.round(100 - w.percent)}% left</span>
-                    <span className="muted u-reset" title={resetTitle(w.resetsAt)}>{resetsIn(w.resetsAt)}</span>
+                    <span>{w.hiddenQuota ? 'Limited' : Math.round(100 - w.percent) + '% left'}</span>
+                    <span className="muted u-reset" title={resetTitle(w.resetsAt)}>{resetsIn(w.resetsAt) || 'Reset unknown'}</span>
                     </div>,
                   ];
                 })}
@@ -622,17 +623,28 @@ function App() {
   );
 }
 
+// Copied or stale percentages must not imply access after the provider rejected a turn.
+function displayWindows(a: Account, st?: AccountStatus, u?: AccountUsage) {
+  const now = Date.now();
+  const windows = (u?.windows ?? []).filter(w => a.kind !== 'codex' || !w.resetsAt || w.resetsAt > now)
+    .map(w => settleWindow(w, now));
+  const blocked = a.kind === 'codex' && ((st?.cooldownUntil ?? 0) > now || windows.some(w => w.label === 'access'));
+  return windows.map(w => ({ ...w, hiddenQuota: blocked && w.percent < 100 }));
+}
+
 function Member({ a, model, st, u }: { a: Account; model?: { id: string; name: string; isDefault: boolean }; st?: AccountStatus; u?: AccountUsage }) {
   const name = `${model?.name ?? KIND_SHORT[a.kind]}${a.effort ? ` · ${a.effort === 'medium' ? 'med' : a.effort}` : ''}`;
   const busy = (st?.busyRuns ?? 0) > 0;
-  const windows = (u?.windows ?? []).map((w) => settleWindow(w)).filter((w) => !w.other).sort((x, y) => (x.label.startsWith('week') ? 1 : 0) - (y.label.startsWith('week') ? 1 : 0));
+  const windows = displayWindows(a, st, u).filter((w) => !w.other).sort((x, y) => (x.label.startsWith('week') ? 1 : 0) - (y.label.startsWith('week') ? 1 : 0));
   const out = st?.login === 'signed-out' || (st?.cooldownUntil ?? 0) > Date.now() || windows.some((w) => w.percent >= 100);
-  // The chip shows only the provider's free full resets; regular window refill times stay in the hover text.
+  const short = windows.find(w => w.label === '5h');
+  const reset = a.kind === 'codex' && short?.resetsAt ? resetsIn(short.resetsAt) : '';
+  const blocked = a.kind === 'codex' && ((st?.cooldownUntil ?? 0) > Date.now() || windows.some(w => w.label === 'access'));
   const credits = u?.resetCredits;
   const creditsTip = credits?.available ? creditsTitle(credits) : undefined;
   // Account labels are "Claude · name"; the first line already names the agent, so show just the account.
   const account = a.label.replace(/^[^·]+·\s*/, '');
-  const tip = `${KIND_SHORT[a.kind]} · ${name}${model?.isDefault ? ' (CLI default)' : ''}\nAccount: ${account}${st?.email ? ` (${st.email})` : ''}\n${a.role === 'off' ? 'Off the team' : a.role === 'master' ? 'Preferred lead' : 'On the team'}${busy ? ' · working' : ''}${out ? ` · ${st?.lastError ?? 'unavailable'}` : ''}\n${windows.map((w) => `${w.label}: ${Math.round(100 - w.percent)}% left${w.resetsAt ? `; ${resetsIn(w.resetsAt)}; ${resetTitle(w.resetsAt)}` : ''}`).join('\n')}${creditsTip ? `\n${creditsTip}` : ''}\nClick: ${a.role === 'off' ? 'add to' : 'remove from'} team`;
+  const tip = `${KIND_SHORT[a.kind]} · ${name}${model?.isDefault ? ' (CLI default)' : ''}\nAccount: ${account}${st?.email ? ` (${st.email})` : ''}\n${a.role === 'off' ? 'Off the team' : a.role === 'master' ? 'Preferred lead' : 'On the team'}${busy ? ' · working' : ''}${out ? ` · ${st?.lastError ?? 'unavailable'}` : ''}\n${windows.map((w) => `${w.label}: ${w.hiddenQuota ? 'Limited' : Math.round(100 - w.percent) + '% left'}${w.resetsAt ? `; ${resetsIn(w.resetsAt)}; ${resetTitle(w.resetsAt)}` : ''}`).join('\n')}${creditsTip ? `\n${creditsTip}` : ''}\nClick: ${a.role === 'off' ? 'add to' : 'remove from'} team`;
   return (
     <span className={`chip ${a.role} ${busy ? 'busy' : ''} ${out ? 'out' : ''}`}>
       <button className="main" title={tip} onClick={() => send({ type: 'toggleTeam', id: a.id })}>
@@ -642,10 +654,11 @@ function Member({ a, model, st, u }: { a: Account; model?: { id: string; name: s
           <span className="meters">
             {windows.map((w) => (
               <span key={w.label} className="meter">
-                <i className={w.label.startsWith('week') ? 'week' : 'short'} style={{ width: `${Math.max(3, 100 - w.percent)}%` }} />
+                <i className={w.label.startsWith('week') ? 'week' : 'short'} style={{ width: `${w.hiddenQuota ? 0 : Math.max(0, 100 - w.percent)}%` }} />
               </span>
             ))}
           </span>
+          {a.kind === 'codex' && <span className="member-reset">{blocked ? 'Limited' + (reset ? ' / 5h ' + reset.replace('resets in ', '') : '') : reset ? '5h ' + reset : '5h reset unknown'}</span>}
           {!!credits?.available && <span className="member-reset" title={creditsTip}>{credits.available} free reset{credits.available === 1 ? '' : 's'}</span>}
         </span>
       </button>
